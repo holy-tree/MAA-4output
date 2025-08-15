@@ -6,27 +6,27 @@ import pandas as pd
 from sklearn.preprocessing import MinMaxScaler
 from torch.utils.data import TensorDataset, DataLoader
 
-# from utils.multiGAN_trainer import train_multi_gan
 from utils.multiGAN_trainer_disccls import train_multi_gan
+from utils.baseframe_trainer import train_baseframe
+
 from typing import List, Optional
 import models
-import os
 import time
 import glob
-from utils.evaluate_visualization import evaluate_best_models
-from utils.util import compute_logdiff
+from utils.evaluate_visualization import *
+
 
 def log_execution_time(func):
-    """Decorator: Record the execution time of the function and dynamically get the function name"""
+    """装饰器：记录函数的运行时间，并动态获取函数名"""
 
-    @wraps(func)  # Preserve the original function's metadata (like __name__)
+    @wraps(func)  # 保留原函数的元信息（如 __name__）
     def wrapper(*args, **kwargs):
-        start_time = time.time()  # Record start time
-        result = func(*args, **kwargs)  # Execute the target function
-        end_time = time.time()  # Record end time
-        elapsed_time = end_time - start_time  # Calculate elapsed time
+        start_time = time.time()  # 记录开始时间
+        result = func(*args, **kwargs)  # 执行目标函数
+        end_time = time.time()  # 记录结束时间
+        elapsed_time = end_time - start_time  # 计算耗时
 
-        # Dynamically get the function name (supports class methods and regular functions)
+        # 动态获取函数名（支持类方法和普通函数）
         func_name = func.__name__
         print(f"MAA_time_series - '{func_name}' elapse time: {elapsed_time:.4f} sec")
         return result
@@ -36,19 +36,19 @@ def log_execution_time(func):
 
 def generate_labels(y):
     """
-    Generate three-category labels based on whether each time step y is higher than the previous moment:
-      - 2: Current value > Previous moment (Rising)
-      - 0: Current value < Previous moment (Falling)
-      - 1: Current value == Previous moment (Stable)
-    For the first time step, the default value is 1 (Stable).
+    根据每个时间步 y 是否比前一时刻更高，生成三分类标签：
+      - 2: 当前值 > 前一时刻（上升）
+      - 0: 当前值 < 前一时刻（下降）
+      - 1: 当前值 == 前一时刻（平稳）
+    对于第一个时间步，默认赋值为1（平稳）。
 
-    Args:
-        y: Array, shape (num_samples, ) or (num_samples, 1)
-    Returns:
-        labels: Generated label array, same length as y
+    参数：
+        y: 数组，形状为 (样本数, ) 或 (样本数, 1)
+    返回：
+        labels: 生成的标签数组，长度与 y 相同
     """
-    y = np.array(y).flatten()  # Convert to a 1D array
-    labels = [0]  # For the first sample, default to stable
+    y = np.array(y).flatten()  # 转成一维数组
+    labels = [0]  # 对于第一个样本，默认平稳
     for i in range(1, len(y)):
         if y[i] > y[i - 1]:
             labels.append(2)
@@ -61,9 +61,11 @@ def generate_labels(y):
 
 class MAA_time_series(MAABase):
     def __init__(self, args, N_pairs: int, batch_size: int, num_epochs: int,
-                 generators_names: List, discriminators_names: Optional[List],
-                 ckpt_dir: str, output_dir: str,
+                 generator_names: List, discriminators_names: Optional[List],
+                 output_dir: str,
                  window_sizes: int,
+                 ERM: bool,
+                 target_name: str,
                  initial_learning_rate: float = 2e-5,
                  train_split: float = 0.8,
                  do_distill_epochs: int = 1,
@@ -75,36 +77,38 @@ class MAA_time_series(MAABase):
                  gan_weights=None,
                  ):
         """
-        Initialize necessary hyperparameters.
+        初始化必备的超参数。
 
-        :param N_pairs: Number of generators or discriminators
-        :param batch_size: Batch size
-        :param num_epochs: Scheduled training epochs
-        :param initial_learning_rate: Initial learning rate
-        :param generators_names: list object, including names of generators with different features
-        :param discriminators_names: list object, including names of discriminators, default is the same if not provided
-        :param ckpt_dir: Directory to save model checkpoints
-        :param output_path: Output directory for visualization, loss function logs, etc.
-        :param ckpt_path: Checkpoint saved during prediction
+        :param N_pairs: 生成器or对抗器的个数
+        :param batch_size: 小批次处理
+        :param num_epochs: 预定训练轮数
+        :param initial_learning_rate: 初始学习率
+        :param generator_names: list object，包括了表示具有不同特征的生成器的名称
+        :param discriminators_names: list object，包括了表示具有不同判别器的名称，如果没有就不写默认一致
+        :param output_path: 可视化、损失函数的log等输出目录
+        :param ckpt_path: 预测时保存的检查点
         """
         super().__init__(N_pairs, batch_size, num_epochs,
-                         generators_names, discriminators_names,
-                         ckpt_dir, output_dir,
+                         generator_names, discriminators_names,
+                         output_dir,
                          initial_learning_rate,
                          train_split,
                          precise,
                          do_distill_epochs, cross_finetune_epochs,
                          device,
                          seed,
-                         ckpt_path)  # Call parent class initialization
+                         ckpt_path)  # 调用父类初始化
 
         self.args = args
         self.window_sizes = window_sizes
-        # Initialize empty dictionaries
+        self.ERM = ERM
+        self.ckpt_dir = os.path.join(output_dir, 'ckpt')
+        self.target_name = target_name
+        # 初始化空字典
         self.generator_dict = {}
         self.discriminator_dict = {"default": models.Discriminator3}
 
-        # Iterate through all attributes in the models module
+        # 遍历 model 模块下的所有属性
         for name in dir(models):
             obj = getattr(models, name)
             if isinstance(obj, type) and issubclass(obj, torch.nn.Module):
@@ -121,7 +125,7 @@ class MAA_time_series(MAABase):
         self.init_hyperparameters()
 
     @log_execution_time
-    def process_data(self, data_path, start_row, end_row,  target_columns, feature_columns_list, log_diff):
+    def process_data(self, data_path, start_row, end_row, target_columns, feature_columns_list):
         """
         Process the input data by loading, splitting, and normalizing it.
 
@@ -143,7 +147,6 @@ class MAA_time_series(MAABase):
         target_column_names = data.columns[target_columns]
         print("Target columns:", target_column_names)
 
-
         # # Select feature columns
         # x = data.iloc[start_row:end_row, feature_columns].values
         # feature_column_names = data.columns[feature_columns]
@@ -163,7 +166,7 @@ class MAA_time_series(MAABase):
             x_list.append(x)
             feature_column_names_list.append(feature_column_names)
 
-        # —— Calculate and print the overall mean and variance of y ——
+        # —— 1. 计算并打印总体 y 的均值和方差 ——
         print(f"Overall  Y mean: {y.mean():.4f}, var: {y.var():.4f}")
 
         # Data splitting using self.train_split
@@ -174,14 +177,7 @@ class MAA_time_series(MAABase):
         test_x_list = [x[train_size:] for x in x_list]
         train_y, test_y = y[:train_size], y[train_size:]
 
-        # —— Perform log differencing on train/test x and y ——
-        if log_diff:
-            train_x_list = [compute_logdiff(x) for x in train_x_list]
-            test_x_list = [compute_logdiff(x) for x in test_x_list]
-            train_y = compute_logdiff(train_y)
-            test_y = compute_logdiff(test_y)
-
-        # —— Calculate and print the mean and variance of train and test ——
+        # —— 3. 计算并打印 train 和 test 的均值、方差 ——
         print(f"Train    Y mean: {train_y.mean():.4f}, var: {train_y.var():.4f}")
         print(f"Test     Y mean: {test_y.mean():.4f}, var: {test_y.var():.4f}")
 
@@ -204,9 +200,9 @@ class MAA_time_series(MAABase):
         self.train_y = self.y_scaler.fit_transform(train_y)
         self.test_y = self.y_scaler.transform(test_y)
 
-        # Generate classification labels for the training set (generated directly on GPU)
+        # 生成训练集的分类标签（直接在 GPU 上生成）
         self.train_labels = generate_labels(self.train_y)
-        # Generate classification labels for the test set
+        # 生成测试集的分类标签
         self.test_labels = generate_labels(self.test_y)
         print(self.train_y[:5])
         print(self.train_labels[:5])
@@ -247,10 +243,10 @@ class MAA_time_series(MAABase):
 
     @log_execution_time
     def init_dataloader(self):
-        """Initialize data loaders for training and evaluation"""
+        """初始化用于训练与评估的数据加载器"""
 
         # Sliding Window Processing
-        # Generate sequence data for different window_sizes separately
+        # 分别生成不同 window_size 的序列数据
         train_data_list = [
             self.create_sequences_combine(self.train_x_list, self.train_y, self.train_labels, w, self.window_sizes[-1])
             for w in self.window_sizes
@@ -261,14 +257,14 @@ class MAA_time_series(MAABase):
             for w in self.window_sizes
         ]
 
-        # Extract x, y, y_gan separately and stack them
+        # 分别提取 x、y、y_gan 并堆叠
         self.train_x_all = [x.to(self.device) for x, _, _, _ in train_data_list]
-        self.train_y_all = train_data_list[0][1]  # All y should be the same, take the first one, no cuda needed for eval
+        self.train_y_all = train_data_list[0][1]  # 所有 y 应该相同，取第一个即可，不用cuda因为要eval
         self.train_y_gan_all = [y_gan.to(self.device) for _, _, y_gan, _ in train_data_list]
         self.train_label_gan_all = [label_gan.to(self.device) for _, _, _, label_gan in train_data_list]
 
         self.test_x_all = [x.to(self.device) for x, _, _, _ in test_data_list]
-        self.test_y_all = test_data_list[0][1]  # All y should be the same, take the first one, no cuda needed for eval
+        self.test_y_all = test_data_list[0][1]  # 所有 y 应该相同，取第一个即可，不用cuda因为要eval
         self.test_y_gan_all = [y_gan.to(self.device) for _, _, y_gan, _ in test_data_list]
         self.test_label_gan_all = [label_gan.to(self.device) for _, _, _, label_gan in test_data_list]
 
@@ -276,7 +272,7 @@ class MAA_time_series(MAABase):
         assert all(torch.equal(test_data_list[0][1], y) for _, y, _, _ in test_data_list), "Test y mismatch!"
 
         """
-        train_x_all.shape  # (N, N, W, F)  Different window_sizes will result in different W, can only stack when W is the same
+        train_x_all.shape  # (N, N, W, F)  不同 window_size 会导致 W 不一样，只能在 W 相同时用 stack
         train_y_all.shape  # (N,)
         train_y_gan_all.shape  # (3, N, W+1)
         """
@@ -285,18 +281,18 @@ class MAA_time_series(MAABase):
 
         for i, (x, y_gan, label_gan) in enumerate(
                 zip(self.train_x_all, self.train_y_gan_all, self.train_label_gan_all)):
-            shuffle_flag = ("transformer" in self.generator_names[i])  # Set the last one to shuffle=True, others to False
+            shuffle_flag = ("transformer" in self.generator_names[i])  # 最后一个设置为 shuffle=True，其余为 False
             dataloader = DataLoader(
                 TensorDataset(x, y_gan, label_gan),
                 batch_size=self.batch_size,
                 shuffle=shuffle_flag,
                 generator=torch.manual_seed(self.seed),
-                drop_last=True  # Drop the last batch if its size is less than batch_size
+                drop_last=True  # 丢弃最后一个不足 batch size 的数据
             )
             self.dataloaders.append(dataloader)
 
-    def init_model(self,num_cls):
-        """Model structure initialization"""
+    def init_model(self, num_cls):
+        """模型结构初始化"""
         assert len(self.generator_names) == self.N, "Generators and Discriminators mismatch!"
         assert isinstance(self.generator_names, list)
         for i in range(self.N):
@@ -306,37 +302,38 @@ class MAA_time_series(MAABase):
         self.discriminators = []
 
         for i, name in enumerate(self.generator_names):
-            # Get corresponding x, y
+            # 获取对应的 x, y
             x = self.train_x_all[i]
             y = self.train_y_all[i]
+            print(f"Generator {i + 1}: Input shape x={x.shape}, Output shape y={y.shape}")
 
-            # Initialize generator
+            # 初始化生成器
             GenClass = self.generator_dict[name]
             if "transformer" in name:
-                gen_model = GenClass(x.shape[-1], output_len=y.shape[-1]).to(self.device)
+                gen_model = GenClass(x.shape[-1], output_len=4).to(self.device)
             else:
-                gen_model = GenClass(x.shape[-1], y.shape[-1]).to(self.device)
+                gen_model = GenClass(x.shape[-1], 4).to(self.device)
 
             self.generators.append(gen_model)
 
-            # Initialize discriminator (default to Discriminator3 only)
+            # 初始化判别器（默认只用 Discriminator3）
             DisClass = self.discriminator_dict[
                 "default" if self.discriminators_names is None else self.discriminators_names[i]]
             dis_model = DisClass(self.window_sizes[i], out_size=y.shape[-1], num_cls=num_cls).to(self.device)
             self.discriminators.append(dis_model)
 
     def init_hyperparameters(self, ):
-        """Initialize hyperparameters required for training"""
-        # Initialization: 1 on the diagonal, 0 otherwise, last column is 1.0
+        """初始化训练所需的超参数"""
+        # 初始化：对角线上为1，其余为0，最后一列为1.0
         self.init_GDweight = []
         for i in range(self.N):
             row = [0.0] * self.N
             row[i] = 1.0
-            row.append(1.0)  # Last column is scale
+            row.append(1.0)  # 最后一列为 scale
             self.init_GDweight.append(row)
 
         if self.gan_weights is None:
-            # Final: Equal division, last column is 1.0
+            # 最终：均分组合，最后一列为1.0
             final_row = [round(1.0 / self.N, 3)] * self.N + [1.0]
             self.final_GDweight = [final_row[:] for _ in range(self.N)]
         else:
@@ -350,24 +347,37 @@ class MAA_time_series(MAABase):
         self.schedular_min_lr = 1e-7
 
     def train(self, logger):
-        results, best_model_state = train_multi_gan(self.args, self.generators, self.discriminators, self.dataloaders,
-                                                    self.window_sizes,
-                                                    self.y_scaler, self.train_x_all, self.train_y_all, self.test_x_all,
-                                                    self.test_y_all, self.test_label_gan_all,
-                                                    self.do_distill_epochs,self.cross_finetune_epochs,
-                                                    self.num_epochs,
-                                                    self.output_dir,
-                                                    self.device,
-                                                    init_GDweight=self.init_GDweight,
-                                                    final_GDweight=self.final_GDweight,
-                                                    logger=logger)
+        if not self.ERM:
+            best_acc, best_model_state = train_multi_gan(
+                self.args, self.generators, self.discriminators, self.dataloaders,
+                self.window_sizes,
+                self.train_x_all, self.train_y_all, self.test_x_all,
+                self.test_y_all, self.test_label_gan_all,
+                self.do_distill_epochs, self.cross_finetune_epochs,
+                self.num_epochs,
+                self.output_dir,
+                self.device,
+                init_GDweight=self.init_GDweight,
+                final_GDweight=self.final_GDweight,
+                logger=logger)
+        else:
+            best_acc, best_model_state = train_baseframe(
+                self.generators[0], self.dataloaders[0],
+                self.y_scaler,
+                self.train_x_all[0], self.train_y_all,
+                self.test_x_all[0], self.test_y_all,
+                self.train_label_gan_all[0], self.test_label_gan_all[0],
+                self.num_epochs,
+                self.output_dir,
+                self.device,
+                logger=logger)
 
         self.save_models(best_model_state)
-        return results
+        return best_acc
 
     def save_models(self, best_model_state):
         """
-        Save the model parameters of all generators and discriminators, including timestamp, model name or number.
+        保存所有 generator 和 discriminator 的模型参数，包含时间戳、模型名称或编号。
         """
         timestamp = time.strftime("%Y%m%d_%H%M%S")
         ckpt_dir = os.path.join(self.ckpt_dir, timestamp)
@@ -376,7 +386,7 @@ class MAA_time_series(MAABase):
         os.makedirs(gen_dir, exist_ok=True)
         os.makedirs(disc_dir, exist_ok=True)
 
-        # Load models and set to eval mode
+        # 加载模型并设为 eval
         for i in range(self.N):
             self.generators[i].load_state_dict(best_model_state[i])
             self.generators[i].eval()
@@ -395,23 +405,108 @@ class MAA_time_series(MAABase):
 
     def get_latest_ckpt_folder(self):
         timestamp = time.strftime("%Y%m%d_%H%M%S")
+        print(self.ckpt_dir)
         all_subdirs = [d for d in glob.glob(os.path.join(self.ckpt_dir, timestamp[0] + "*")) if os.path.isdir(d)]
         if not all_subdirs:
-            raise FileNotFoundError("No checkpoint records!!")
+            raise FileNotFoundError("❌ No checkpoint records!!")
         latest = max(all_subdirs, key=os.path.getmtime)
-        print(f"Auto loaded checkpoint file: {latest}")
+        print(f"📂 Auto loaded checkpoint file: {latest}")
         return latest
 
     def load_model(self):
         gen_path = os.path.join(self.ckpt_path, "g{gru}", "generator.pt")
         if os.path.exists(gen_path):
             self.generators[0].load_state_dict(torch.load(gen_path, map_location=self.device))
-            print(f"Loaded generator from {gen_path}")
+            print(f"✅ Loaded generator from {gen_path}")
         else:
-            raise FileNotFoundError(f"Generator checkpoint not found at: {gen_path}")
+            raise FileNotFoundError(f"❌ Generator checkpoint not found at: {gen_path}")
+
+    # def pred(self):
+    #     if self.ckpt_path == "latest":
+    #         self.ckpt_path = self.get_latest_ckpt_folder()
+
+    #     print("Start predicting with all generators..")
+    #     best_model_state = [None for _ in range(self.N)]
+    #     current_path = os.path.join(self.ckpt_path, "generators")
+
+    #     for i, gen in enumerate(self.generators):
+    #         gen_name = type(gen).__name__
+    #         save_path = os.path.join(current_path, f"{i + 1}_{gen_name}.pt")
+    #         state_dict = torch.load(save_path, map_location=self.device, weights_only=True)
+    #         gen.load_state_dict(state_dict)
+    #         best_model_state[i] = state_dict
+
+    #     csv_save_dir = self.output_dir
+    #     test_csv_dir = os.path.join(csv_save_dir, "test")
+    #     if not os.path.exists(test_csv_dir):
+    #         os.makedirs(test_csv_dir)
+    #     train_csv_dir = os.path.join(csv_save_dir, "train")
+    #     if not os.path.exists(train_csv_dir):
+    #         os.makedirs(train_csv_dir)
+    #     # —— 新增：遍历每个 generator，把“归一化后”->“原始价格”的真实/预测值保存到 CSV ——
+    #     with torch.no_grad():
+    #         for i, gen in enumerate(self.generators):
+    #             gen.eval()
+    #             # 准备输入、真实 y
+    #             x_test = self.test_x_all[i]  # Tensor on device, shape=(N, W, F)
+    #             y_true_norm = self.test_y_all.cpu().numpy()  # shape=(N,)
+    #             # 前向预测（归一化后）
+    #             y_pred_norm = gen(x_test)[0].cpu().numpy().reshape(-1, 1)  # (N,1)
+    #             # 反归一化回原始值
+    #             y_true = self.y_scaler.inverse_transform(y_true_norm.reshape(-1, 1)).flatten()
+    #             y_pred = self.y_scaler.inverse_transform(y_pred_norm).flatten()
+
+    #             df = pd.DataFrame({
+    #                 'true': y_true,
+    #                 'pred': y_pred
+    #             })
+    #             test_csv_path = os.path.join(test_csv_dir,f'{self.generator_names[i]}.csv')
+    #             df.to_csv(test_csv_path, index=False)
+    #             print(f"Saved true vs pred for generator {self.generator_names[i]} at: {test_csv_path}")
+
+    #     test_csv_paths = glob.glob(os.path.join(test_csv_dir, '*.csv'))
+    #     all_true_series, pred_series_list, pred_labels = read_and_collect_data(test_csv_paths)
+    #     if self.N>1:
+    #     # 绘制密度图
+    #         plot_density(all_true_series, pred_series_list, pred_labels, self.output_dir, alpha=0.4,
+    #                      no_grid=True,mode='test',target_name=self.target_name)
+
+    #     with torch.no_grad():
+    #         for i, gen in enumerate(self.generators):
+    #             gen.eval()
+    #             # 准备输入、真实 y
+    #             x_train = self.train_x_all[i]  # Tensor on device, shape=(N, W, F)
+    #             y_true_norm = self.train_y_all.cpu().numpy()  # shape=(N,)
+    #             # 前向预测（归一化后）
+    #             y_pred_norm = gen(x_train)[0].cpu().numpy().reshape(-1, 1)  # (N,1)
+    #             # 反归一化回原始值
+    #             y_true = self.y_scaler.inverse_transform(y_true_norm.reshape(-1, 1)).flatten()
+    #             y_pred = self.y_scaler.inverse_transform(y_pred_norm).flatten()
+
+    #             df = pd.DataFrame({
+    #                 'true': y_true,
+    #                 'pred': y_pred
+    #             })
+
+    #             train_csv_path = os.path.join(train_csv_dir,f'{self.generator_names[i]}.csv')
+    #             df.to_csv(train_csv_path, index=False)
+    #             print(f"Saved true vs pred for generator {self.generator_names[i]} at: {train_csv_path}")
+
+    #     train_csv_paths = glob.glob(os.path.join(train_csv_dir, '*.csv'))
+    #     all_true_series, pred_series_list, pred_labels = read_and_collect_data(train_csv_paths)
+
+    #     # 绘制密度图
+    #     if self.N > 1:
+    #         plot_density(all_true_series, pred_series_list, pred_labels, self.output_dir, alpha=0.4,
+    #                      no_grid=True,mode='train',target_name=self.target_name)
+
+    #     results = evaluate_best_models(self.generators, best_model_state, self.train_x_all, self.train_y_all,
+    #                                    self.test_x_all, self.test_y_all, self.y_scaler,
+    #                                    self.output_dir,self.generator_names,self.target_name,self.ERM)
+    #     return results
 
     def pred(self):
-        if self.ckpt_path == "auto":
+        if self.ckpt_path == "latest":
             self.ckpt_path = self.get_latest_ckpt_folder()
 
         print("Start predicting with all generators..")
@@ -421,48 +516,101 @@ class MAA_time_series(MAABase):
         for i, gen in enumerate(self.generators):
             gen_name = type(gen).__name__
             save_path = os.path.join(current_path, f"{i + 1}_{gen_name}.pt")
-            state_dict = torch.load(save_path, map_location=self.device)
+            state_dict = torch.load(save_path, map_location=self.device, weights_only=True)
             gen.load_state_dict(state_dict)
             best_model_state[i] = state_dict
 
-        results = evaluate_best_models(self.generators, best_model_state, self.train_x_all, self.train_y_all,
-                                       self.test_x_all, self.test_y_all, self.y_scaler,
-                                       self.output_dir)
+        csv_save_dir = self.output_dir
+        test_csv_dir = os.path.join(csv_save_dir, "test")
+        if not os.path.exists(test_csv_dir):
+            os.makedirs(test_csv_dir)
+        train_csv_dir = os.path.join(csv_save_dir, "train")
+        if not os.path.exists(train_csv_dir):
+            os.makedirs(train_csv_dir)
 
-        # —— New: Iterate through each generator and save the true/predicted values from "normalized" to "original price" into CSV ——
+        # 预测并保存测试集结果
         with torch.no_grad():
+            y_pred_norm_list = []
             for i, gen in enumerate(self.generators):
                 gen.eval()
-                # Prepare input, true y
-                x_test = self.test_x_all[i]  # Tensor on device, shape=(N, W, F)
-                y_true_norm = self.test_y_all.cpu().numpy()  # shape=(N,)
-                # Forward prediction (after normalization)
-                y_pred_norm = gen(x_test)[0].cpu().numpy().reshape(-1, 1)  # (N,1)
-                # Inverse normalize back to original values
-                y_true = self.y_scaler.inverse_transform(y_true_norm.reshape(-1, 1)).flatten()
-                y_pred = self.y_scaler.inverse_transform(y_pred_norm).flatten()
+                x_test = self.test_x_all[i]
 
-                df = pd.DataFrame({
-                    'true': y_true,
-                    'pred': y_pred
-                })
-                csv_save_path = "true2pred"
-                if not os.path.exists(csv_save_path):
-                    os.makedirs(csv_save_path)
-                out_path = os.path.join(csv_save_path, f'predictions_gen{i + 1}.csv')
-                df.to_csv(out_path, index=False)
-                print(f"Saved true vs pred for generator {i + 1} at: {out_path}")
+                # 确保预测结果是二维的 (batch_size, num_features)
+                y_pred_norm = gen(x_test)[0].cpu().numpy()
+                y_pred_norm_list.append(y_pred_norm)
 
+            # 关键修改：对所有生成器的预测结果取平均，将维度从 (3, 543, 4) 压缩为 (543, 4)
+            y_pred_norm_full = np.mean(np.stack(y_pred_norm_list, axis=0), axis=0)
+
+            # 获取真实值（归一化后）
+            y_true_norm_full = self.test_y_all.cpu().numpy()
+
+            # 反归一化回原始值
+            # 现在 y_pred_norm_full 的形状是 (543, 4)，可以被 y_scaler 正确处理
+            y_pred_full = self.y_scaler.inverse_transform(y_pred_norm_full)
+            y_true_full = self.y_scaler.inverse_transform(y_true_norm_full)
+
+            # 将结果保存到单个 CSV 文件中
+            df_test = pd.DataFrame(y_true_full, columns=[f'true_{i + 1}' for i in range(y_true_full.shape[1])])
+            for i in range(y_pred_full.shape[1]):
+                df_test[f'pred_{i + 1}'] = y_pred_full[:, i]
+
+            test_csv_path = os.path.join(test_csv_dir, 'all_generators.csv')
+            df_test.to_csv(test_csv_path, index=False)
+            print(f"Saved true vs pred for all generators at: {test_csv_path}")
+
+        # 绘制密度图（如果你仍然想为每个生成器绘制，需要修改这部分）
+        test_csv_paths = glob.glob(os.path.join(test_csv_dir, '*.csv'))
+        all_true_series, pred_series_list, pred_labels = read_and_collect_data(test_csv_paths)
+        if self.N > 1:
+            plot_density(all_true_series, pred_series_list, pred_labels, self.output_dir, alpha=0.4,
+                         no_grid=True, mode='test', target_name=self.target_name)
+
+        # 预测并保存训练集结果 (逻辑与测试集相同)
+        with torch.no_grad():
+            y_pred_norm_list = []
+            for i, gen in enumerate(self.generators):
+                gen.eval()
+                x_train = self.train_x_all[i]
+                y_pred_norm = gen(x_train)[0].cpu().numpy()
+                y_pred_norm_list.append(y_pred_norm)
+
+            # ⚠️ 关键修改：将 np.concatenate 替换为 np.mean(np.stack(...))
+            y_pred_norm_full = np.mean(np.stack(y_pred_norm_list, axis=0), axis=0)
+
+            y_true_norm_full = self.train_y_all.cpu().numpy()
+
+            y_pred_full = self.y_scaler.inverse_transform(y_pred_norm_full)
+            y_true_full = self.y_scaler.inverse_transform(y_true_norm_full)
+
+            df_train = pd.DataFrame(y_true_full, columns=[f'true_{i + 1}' for i in range(y_true_full.shape[1])])
+            for i in range(y_pred_full.shape[1]):
+                df_train[f'pred_{i + 1}'] = y_pred_full[:, i]
+
+            train_csv_path = os.path.join(train_csv_dir, 'all_generators.csv')
+            df_train.to_csv(train_csv_path, index=False)
+            print(f"Saved true vs pred for all generators at: {train_csv_path}")
+
+        train_csv_paths = glob.glob(os.path.join(train_csv_dir, '*.csv'))
+        all_true_series, pred_series_list, pred_labels = read_and_collect_data(train_csv_paths)
+
+        if self.N > 1:
+            plot_density(all_true_series, pred_series_list, pred_labels, self.output_dir, alpha=0.4,
+                         no_grid=True, mode='train', target_name=self.target_name)
+
+        results = evaluate_best_models(self.generators, best_model_state, self.train_x_all, self.train_y_all,
+                                       self.test_x_all, self.test_y_all, self.y_scaler,
+                                       self.output_dir, self.generator_names, self.target_name, self.ERM)
         return results
 
     def distill(self):
-        """Evaluate model performance and visualize results"""
+        """评估模型性能并可视化结果"""
         pass
 
     def visualize_and_evaluate(self):
-        """Evaluate model performance and visualize results"""
+        """评估模型性能并可视化结果"""
         pass
 
     def init_history(self):
-        """Initialize the metric recording structure during training"""
+        """初始化训练过程中的指标记录结构"""
         pass

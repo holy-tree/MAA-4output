@@ -1,8 +1,8 @@
+import torch
 import torch.nn as nn
 import copy
 
-
-from .evaluate_visualization import *
+from utils.evaluate_visualization import *
 import torch.optim.lr_scheduler as lr_scheduler
 import time
 import torch.nn.functional as F
@@ -15,9 +15,12 @@ from torch.cuda.amp import GradScaler
 scaler = GradScaler()
 
 
-def train_multi_gan(args, generators, discriminators, dataloaders,
+def train_multi_gan(args,
+                    generators, discriminators,
+                    dataloaders,
                     window_sizes,
-                    y_scaler, train_xes, train_y, val_xes, val_y, val_labels,
+                    train_xes, train_y,
+                    val_xes, val_y, val_labels,
                     distill_epochs, cross_finetune_epochs,
                     num_epochs,
                     output_dir,
@@ -33,7 +36,7 @@ def train_multi_gan(args, generators, discriminators, dataloaders,
                         [0.333, 0.333, 0.333, 1.0]  # gammas_final...,
                     ],
                     logger=None,
-                    dynamic_weight = False):
+                    dynamic_weight=False):
     N = len(generators)
 
     assert N == len(discriminators)
@@ -43,29 +46,30 @@ def train_multi_gan(args, generators, discriminators, dataloaders,
     g_learning_rate = 2e-5
     d_learning_rate = 2e-5
 
-    # Binary cross-entropy loss function, might have issues
+    # 二元交叉熵【损失函数，可能会有问题
     # criterion = nn.BCELoss()
     criterion = nn.BCEWithLogitsLoss()
 
     optimizers_G = [torch.optim.AdamW(model.parameters(), lr=g_learning_rate, betas=(0.9, 0.999))
                     for model in generators]
 
-    # Set ReduceLROnPlateau scheduler for each optimizer
+    # 为每个优化器设置 ReduceLROnPlateau 调度器
     schedulers = [lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.1, patience=16, min_lr=1e-7)
                   for optimizer in optimizers_G]
 
     optimizers_D = [torch.optim.Adam(model.parameters(), lr=d_learning_rate, betas=(0.9, 0.999))
                     for model in discriminators]
 
-    best_epoch = [-1 for _ in range(N)]  #
+    best_epoch_mse = [-1 for _ in range(N)]
+    best_epoch_acc = [-1 for _ in range(N)]
 
-    # Define keys for generating history records
+    # 定义生成历史记录的关键字
     """
-    Taking three as an example, the keys look like this:
-    ['G1', 'G2', 'G3',
-    'D1', 'D2', 'D3',
-    'MSE_G1', 'MSE_G2', 'MSE_G3',
-    'val_G1', 'val_G2', 'val_G3',
+    以三个为例，keys长得是这样得的：
+    ['G1', 'G2', 'G3', 
+    'D1', 'D2', 'D3', 
+    'MSE_G1', 'MSE_G2', 'MSE_G3', 
+    'val_G1', 'val_G2', 'val_G3', 
     'D1_G1', 'D2_G1', 'D3_G1', 'D1_G2', 'D2_G2', 'D3_G2', 'D1_G3', 'D2_G3', 'D3_G3'
     ]
     """
@@ -89,10 +93,11 @@ def train_multi_gan(args, generators, discriminators, dataloaders,
             d_g_keys.append(d_key + "_" + g_key)
     keys.extend(d_g_keys)
 
-    # Create a dictionary containing np.zeros(num_epochs) for each key
+    # 创建包含每个值为np.zeros(num_epochs)的字典
     hists_dict = {key: np.zeros(num_epochs) for key in keys}
 
     best_mse = [float('inf') for _ in range(N)]
+    best_acc = [0.0 for _ in range(N)]
 
     best_model_state = [None for _ in range(N)]
 
@@ -108,23 +113,23 @@ def train_multi_gan(args, generators, discriminators, dataloaders,
         if epoch < 10:
             weight_matrix = torch.tensor(init_GDweight).to(device)
         elif dynamic_weight:
-            # —— Dynamically calculate G-D weight matrix ——
-            # Get the loss for each G from the previous round's validation loss
+            # —— 动态计算 G-D weight 矩阵 ——
+            # 从上一轮的 validation loss 里拿到每个 G 的损失
             # val_loss_keys = ['val_G1', 'val_G2', ..., 'val_GN']
             losses = torch.stack([
-                      torch.tensor(hists_dict[val_loss_keys[i]][epoch - 1])
-             for i in range(N)
+                torch.tensor(hists_dict[val_loss_keys[i]][epoch - 1])
+                for i in range(N)
             ]).to(device)  # shape: [N]
 
-            # Performance Perf_i = -loss_i, beta controls "hardness"
+            # 性能 Perf_i = -loss_i，beta 控制“硬度”
             perf = torch.exp(-losses)  # shape: [N]
             probs = perf / perf.sum()  # shape: [N], softmax over generators
 
-            # Construct N×N matrix used for training Generator: each row is the same distribution
+            # 构造训练 Generator 时用的 N×N 矩阵：每行都是同一分布
             weight_G = probs.unsqueeze(0).repeat(N, 1)  # shape: [N, N]
             weight_G = weight_G + torch.eye(N, device=device)
 
-            # Construct N×(N+1) matrix for training Discriminator: the last column remains 1.0 (for real data)
+            # 构造训练 Discriminator 时的 N×(N+1) 矩阵：最后一列保持 1.0（给真数据）
             ones = torch.ones((N, 1), device=device)
             weight_matrix = torch.cat([weight_G, ones], dim=1)  # shape: [N, N+1]
         else:
@@ -171,7 +176,7 @@ def train_multi_gan(args, generators, discriminators, dataloaders,
                                                 criterion, weight_matrix,
                                                 device, mode="train_D")
 
-            # 3. Store into loss_dict
+            # 3. 存入 loss_dict
             for i in range(N):
                 loss_dict[d_keys[i]].append(loss_D[i].item())
 
@@ -180,20 +185,13 @@ def train_multi_gan(args, generators, discriminators, dataloaders,
                     key = f'D{i}_G{j}'
                     loss_dict[key].append(lossD_G[i - 1, j - 1].item())
 
-            # based on batch index parity cross-train the two GANs (Comment removed as code doesn't match)
+            # 根据批次的奇偶性交叉训练两个GAN
             # if batch_idx% 2 == 0:
             for optimizer_D in optimizers_D:
                 optimizer_D.zero_grad()
 
             # TODO: to see whether there is need to add together
 
-            # for i, loss in enumerate(loss_D):
-            #     if i != N - 1:
-            #         loss.backward(retain_graph=True)
-            #     else:
-            #         loss.backward()
-
-            # loss_D.sum(dim=0).backward()
             scaler.scale(loss_D.sum(dim=0)).backward()
 
             for i in range(N):
@@ -204,7 +202,7 @@ def train_multi_gan(args, generators, discriminators, dataloaders,
                 discriminators[i].eval()
                 generators[i].train()
 
-            '''Train Generator'''
+            '''训练生成器'''
             weight = weight_matrix[:, :-1].clone().detach()  # [N, N]
 
             loss_G, loss_mse_G = discriminate_fake(args, X, Y, LABELS,
@@ -221,12 +219,6 @@ def train_multi_gan(args, generators, discriminators, dataloaders,
             for optimizer_G in optimizers_G:
                 optimizer_G.zero_grad()
 
-            # for i, loss in enumerate(loss_G):
-            # if i != N - 1:
-            #     loss.backward(retain_graph=True)
-            # else:
-            #     loss.backward()
-            # loss_G.sum(dim=0).backward()
             scaler.scale(loss_G).sum(dim=0).backward()
 
             for optimizer_G in optimizers_G:
@@ -240,13 +232,18 @@ def train_multi_gan(args, generators, discriminators, dataloaders,
         improved = [False] * 3
         for i in range(N):
 
-            hists_dict[val_loss_keys[i]][epoch],hists_dict[acc_keys[i]][epoch]  = validate_with_label(generators[i], val_xes[i], val_y, val_labels[i])
+            hists_dict[val_loss_keys[i]][epoch], hists_dict[acc_keys[i]][epoch] = validate_with_label(generators[i],
+                                                                                                      val_xes[i], val_y,
+                                                                                                      val_labels[i])
 
             if hists_dict[val_loss_keys[i]][epoch].item() < best_mse[i]:
                 best_mse[i] = hists_dict[val_loss_keys[i]][epoch]
                 best_model_state[i] = copy.deepcopy(generators[i].state_dict())
-                best_epoch[i] = epoch + 1
+                best_epoch_mse[i] = epoch + 1
                 improved[i] = True
+            if hists_dict[acc_keys[i]][epoch] > best_acc[i]:
+                best_acc[i] = hists_dict[acc_keys[i]][epoch]
+                best_epoch_acc[i] = epoch + 1
 
             schedulers[i].step(hists_dict[val_loss_keys[i]][epoch])
 
@@ -308,7 +305,7 @@ def train_multi_gan(args, generators, discriminators, dataloaders,
                     discriminators[D_rank[0]].eval()
                     generators[G_rank[0]].train()
 
-                    '''Train Generator'''
+                    '''训练生成器'''
                     weight = weight_matrix[:, :-1].clone().detach()  # [N, N]
                     loss_G, loss_mse_G = discriminate_fake(args, [X[G_rank[0]]], [Y[D_rank[0]]], [LABELS[D_rank[0]]],
                                                            [generators[G_rank[0]]], [discriminators[D_rank[0]]],
@@ -324,73 +321,8 @@ def train_multi_gan(args, generators, discriminators, dataloaders,
                     scaler.step(optimizers_G[G_rank[0]])
                     scaler.update()
 
-                validate_G_loss, validate_G_acc = validate_with_label(generators[G_rank[0]], val_xes[G_rank[0]], val_y, val_labels[G_rank[0]])
-
-                    # g0 = G_rank[0]  # Best Generator index
-                    # # —— 1. Train all D_i ——
-                    # for d0 in D_rank:
-                    #     generators[g0].eval()
-                    #     discriminators[d0].train()
-                    #
-                    #     # Only use the input from G_best X[g0], corresponding label LABELS[d0] for D_i
-                    #     loss_D, _ = discriminate_fake(
-                    #         args,
-                    #         [X[g0]], [Y[d0]], [LABELS[d0]],
-                    #         [generators[g0]], [discriminators[d0]],
-                    #         [window_sizes[d0]], target_num,
-                    #         criterion,
-                    #         weight_matrix[d0, g0],  # Original weight for (D_i, G_best)
-                    #         device,
-                    #         mode="train_D"
-                    #     )
-                    #     optimizers_D[d0].zero_grad()
-                    #     scaler.scale(loss_D.sum()).backward()
-                    #     scaler.step(optimizers_D[d0])
-                    #     scaler.update()
-                    #
-                    # # —— 2. Find the D with the minimum loss for G_best ——
-                    # gen_losses = []
-                    # for d0 in D_rank:
-                    #     # Note: mode="train_G" here, returns loss_G, loss_mse_G
-                    #     loss_G, _ = discriminate_fake(
-                    #         args,
-                    #         [X[g0]], [Y[d0]], [LABELS[d0]],
-                    #         [generators[g0]], [discriminators[d0]],
-                    #         [window_sizes[d0]], target_num,
-                    #         criterion,
-                    #         weight_matrix[d0, g0],
-                    #         device,
-                    #         mode="train_G"
-                    #     )
-                    #     gen_losses.append(loss_G.item())
-                    #
-                    # # Index of D corresponding to minimum loss
-                    # d_min = D_rank[int(np.argmin(gen_losses))]
-                    #
-                    # # —— 3. Train the generator with D_min ——
-                    # discriminators[d_min].eval()
-                    # generators[g0].train()
-                    #
-                    # loss_G, loss_mse_G = discriminate_fake(
-                    #     args,
-                    #     [X[g0]], [Y[d_min]], [LABELS[d_min]],
-                    #     [generators[g0]], [discriminators[d_min]],
-                    #     [window_sizes[d_min]], target_num,
-                    #     criterion,
-                    #     weight_matrix[d_min, g0],
-                    #     device,
-                    #     mode="train_G"
-                    # )
-                    # optimizers_G[g0].zero_grad()
-                    # scaler.scale(loss_G.sum()).backward()
-                    # scaler.step(optimizers_G[g0])
-                    # scaler.update()
-                    #
-                    # # Finally, perform another validation
-                    # validate_G_loss, validate_G_acc = validate_with_label(
-                    #     generators[g0],
-                    #     val_xes[g0], val_y, val_labels[g0]
-                    # )
+                validate_G_loss, validate_G_acc = validate_with_label(generators[G_rank[0]], val_xes[G_rank[0]], val_y,
+                                                                      val_labels[G_rank[0]])
 
                 if validate_G_loss >= cross_best_Gloss:
                     generators[G_rank[0]].load_state_dict(best_model_state[G_rank[0]])
@@ -399,33 +331,30 @@ def train_multi_gan(args, generators, discriminators, dataloaders,
                     cross_best_Gloss = validate_G_loss
                     best_mse[G_rank[0]] = cross_best_Gloss
                     best_model_state[G_rank[0]] = copy.deepcopy(generators[G_rank[0]].state_dict())
-                    best_epoch[G_rank[0]] = epoch + 1
+                    best_epoch_mse[G_rank[0]] = epoch + 1
 
-                # print(
-                #     f"== Cross finetune Epoch [{e + 1}/{num_epochs}]: G{G_rank[0] + 1} with D{d_min + 1}: Validation MSE {validate_G_loss:.8f}, Validation Acc {validate_G_acc*100:.2f}%")
-                # logging.info(
-                #     f"== Cross finetune Epoch [{e + 1}/{num_epochs}]: G{G_rank[0] + 1} wi
                 print(
-                    f"== Cross finetune Epoch [{e + 1}/{num_epochs}]: G{G_rank[0] + 1} with D{D_rank[0] + 1}: Validation MSE {validate_G_loss:.8f}, Validation Acc {validate_G_acc*100:.2f}%")
+                    f"== Cross finetune Epoch [{e + 1}/{num_epochs}]: G{G_rank[0] + 1} with D{D_rank[0] + 1}: Validation MSE {validate_G_loss:.8f}, Validation Acc {validate_G_acc * 100:.2f}%")
                 logging.info(
-                    f"== Cross finetune Epoch [{e + 1}/{num_epochs}]: G{G_rank[0] + 1} with D{D_rank[0] + 1}: Validation MSE {validate_G_loss:.8f}, Validation Acc {validate_G_acc*100:.2f}%")  # NEW
+                    f"== Cross finetune Epoch [{e + 1}/{num_epochs}]: G{G_rank[0] + 1} with D{D_rank[0] + 1}: Validation MSE {validate_G_loss:.8f}, Validation Acc {validate_G_acc * 100:.2f}%")  # NEW
 
-        # At the end of each epoch, print training losses
-        print(f"Epoch [{epoch + 1}/{num_epochs}]")
-        # Dynamically generate print string
+        # 动态生成打印字符串
         log_str_mse = ", ".join(
             f"G{i + 1}: {hists_dict[key][epoch]:.8f}"
             for i, key in enumerate(val_loss_keys)
         )
         log_str_acc = ", ".join(
-            f"G{i + 1}: {hists_dict[key][epoch]*100:.2f} %"
+            f"G{i + 1}: {hists_dict[key][epoch] * 100:.2f} %"
             for i, key in enumerate(acc_keys)
         )
-        print(f"Validation MSE {log_str_mse}, Accuracy {log_str_acc}")
-        best_info = ", ".join([f"G{i + 1}:{best_epoch[i]}" for i in range(N)])
+        # if len(acc_keys) == 1:
+        #     best_info = ", ".join([f"G{i + 1}:{best_epoch_mse[i]}" for i in range(N)])
+        # else:
+        #     best_info = ", ".join([f"G{i + 1}:{best_epoch_mse[i]}" for i in range(N)])
 
-        print(f"patience counter:{patience_counter}, Best epochs | {best_info}")
-        logging.info("EPOCH %d | Validation MSE: %s | Accuracy: %s", epoch + 1, log_str_mse, log_str_acc)  # NEW
+        logging.info("Epoch %d | Validation MSE: %s | Accuracy: %s", epoch + 1, log_str_mse, log_str_acc)  # NEW
+        # print(f"Patience Counter:{patience_counter}, Best MSE Epochs | {best_info}")
+        print(f"Patience Counter:{patience_counter}/{patience}")
         if not any(improved):
             patience_counter += 1
         else:
@@ -464,17 +393,22 @@ def train_multi_gan(args, generators, discriminators, dataloaders,
 
     plot_mse_loss(hist_MSE_G, hist_val_loss, epoch, output_dir)
 
-    # Before outputting, first concatenate strings
-    best_info = ", ".join([f"G{i + 1}:{best_epoch[i]}" for i in range(N)])
+    mse_info = ", ".join([f"G{i + 1}:{best_epoch_mse[i]}" for i in range(N)])
+    acc_info = ", ".join([f"G{i + 1}:{best_epoch_acc[i]}" for i in range(N)])
+    acc_value_info = ", ".join([f"G{i + 1}: {best_acc[i] * 100:.2f}%" for i in range(N)])
+    mse_value_info = ", ".join([f"G{i + 1}: {best_mse[i]:.6f}" for i in range(N)])
 
-    # Print to one line at once
-    print(f"Best epochs | {best_info}")
-    logging.info(f"Best epochs | {best_info}")
+    print(f"[Best MSE Epochs]     {mse_info}")
+    print(f"[Best MSE Values]     {mse_value_info}")
+    print(f"[Best ACC Epochs]     {acc_info}")
+    print(f"[Best Accuracy Values]{acc_value_info}")
 
-    results = evaluate_best_models(generators, best_model_state, train_xes, train_y, val_xes, val_y, y_scaler,
-                                   output_dir)
+    logging.info(f"[Best MSE Epochs]     {mse_info}")
+    logging.info(f"[Best MSE Values]     {mse_value_info}")
+    logging.info(f"[Best ACC Epochs]     {acc_info}")
+    logging.info(f"[Best Accuracy Values]{acc_value_info}")
 
-    return results, best_model_state
+    return best_acc, best_model_state
 
 
 def discriminate_fake(args, X, Y, LABELS,
@@ -489,37 +423,65 @@ def discriminate_fake(args, X, Y, LABELS,
 
     # discriminator output for real data
     with get_autocast_context(args.amp_dtype):
-        # Automatic Mixed Precision context
+        # 自动混合精度上下文
         dis_real_outputs = [model(y, label) for (model, y, label) in zip(discriminators, Y, LABELS)]
         outputs = [generator(x) for (generator, x) in zip(generators, X)]  # cannot be omitted
         real_labels = [torch.ones_like(dis_real_output).to(device) for dis_real_output in dis_real_outputs]
         fake_data_G, fake_logits_G = zip(*outputs)
-        # Assuming fake_logits_G is a list, each element is a [batch_size, num_classes] tensor
+        # 假设 fake_logits_G 是一个 list，每个元素是 [batch_size, num_classes] 的 tensor
         fake_cls_G = [torch.argmax(logit, dim=1) for logit in fake_logits_G]  # shape: [batch_size]
 
         lossD_real = [criterion(dis_real_output, real_label) for (dis_real_output, real_label) in
                       zip(dis_real_outputs, real_labels)]
 
+    # fake_cls_temp_G = [None] * N
+    # if mode == "train_D":
+    #     # G1生成的数据
+    #     fake_data_temp_G = [fake_data.detach() for fake_data in fake_data_G]
+    #     # 拼接之后可以让生成的假数据，既包含假数据又包含真数据，
+    #     fake_data_temp_G = [torch.cat([label[:, :window_size, :], fake_data.reshape(-1, 1, target_num)], axis=1)
+    #                         for (label, window_size, fake_data) in zip(Y, window_sizes, fake_data_temp_G)]
+    #     # G1生成的cls logits
+    #     # fake_cls_temp_G = [fake_logits.detach() for fake_logits in fake_cls_G]
+    #     # # 拼接之后可以让生成的假数据，既包含假数据又包含真数据，
+    #     # fake_cls_temp_G = [torch.cat([label[:, :window_size, :], fake_cls.reshape(-1, 1, target_num)], axis=1)
+    #     #                    for (label, window_size, fake_cls) in zip(Y, window_sizes, fake_cls_temp_G)]
+    #     fake_cls_temp_G = [fake_cls.detach() for fake_cls in fake_cls_G]
+    #     fake_cls_temp_G = [torch.cat([label[:, :window_size, :], fake_cls.unsqueeze(-1).unsqueeze(1)], axis=1)
+    #                 for (label, window_size, fake_cls) in zip(LABELS, window_sizes, fake_cls_temp_G)]
+
+    # elif mode == "train_G":
+    #     # 拼接之后可以让生成的假数据，既包含假数据又包含真数据，
+    #     # fake_data_temp_G = [torch.cat([y[:, :window_size, :], fake_data.reshape(-1, 1, target_num)], axis=1)
+    #     #                     for (y, window_size, fake_data) in zip(Y, window_sizes, fake_data_G)]
+    #     # fake_cls_temp_G = [torch.cat([label[:, :window_size, :], fake_cls.reshape(-1, 1, target_num)], axis=1)
+    #     #                    for (label, window_size, fake_cls) in zip(LABELS, window_sizes, fake_cls_G)]
+    #     fake_data_temp_G = [torch.cat([y[:, :window_size, :], fake_data.reshape(-1, 1, target_num)], axis=1)
+    #                     for (y, window_size, fake_data) in zip(Y, window_sizes, fake_data_G)]
+
+    #     fake_cls_temp_G = [torch.cat([label[:, :window_size, :], fake_cls.unsqueeze(-1).unsqueeze(1)], axis=1)
+    #                 for (label, window_size, fake_cls) in zip(LABELS, window_sizes, fake_cls_temp_G)]
+
     if mode == "train_D":
-        # Data generated by G1
         fake_data_temp_G = [fake_data.detach() for fake_data in fake_data_G]
-        # After concatenation, the generated fake data can include both fake and real data.
         fake_data_temp_G = [torch.cat([label[:, :window_size, :], fake_data.reshape(-1, 1, target_num)], axis=1)
                             for (label, window_size, fake_data) in zip(Y, window_sizes, fake_data_temp_G)]
-        # CLS logits generated by G1
-        fake_cls_temp_G = [fake_logits.detach() for fake_logits in fake_cls_G]
-        # After concatenation, the generated fake data can include both fake and real data.
-        fake_cls_temp_G = [torch.cat([label[:, :window_size, :], fake_cls.reshape(-1, 1, target_num)], axis=1)
-                           for (label, window_size, fake_cls) in zip(Y, window_sizes, fake_cls_temp_G)]
+
+        # ✅ 正确：在当前分支中完整定义和赋值
+        fake_cls_detached = [fake_cls.detach() for fake_cls in fake_cls_G]
+        fake_cls_temp_G = [torch.cat([label[:, :window_size, :], fake_cls.unsqueeze(-1).unsqueeze(1)], axis=1)
+                           for (label, window_size, fake_cls) in zip(LABELS, window_sizes, fake_cls_detached)]
+
     elif mode == "train_G":
-        # After concatenation, the generated fake data can include both fake and real data.
         fake_data_temp_G = [torch.cat([y[:, :window_size, :], fake_data.reshape(-1, 1, target_num)], axis=1)
                             for (y, window_size, fake_data) in zip(Y, window_sizes, fake_data_G)]
-        fake_cls_temp_G = [torch.cat([label[:, :window_size, :], fake_cls.reshape(-1, 1, target_num)], axis=1)
+
+        # ✅ 正确：在当前分支中完整定义和赋值
+        fake_cls_temp_G = [torch.cat([label[:, :window_size, :], fake_cls.unsqueeze(-1).unsqueeze(1)], axis=1)
                            for (label, window_size, fake_cls) in zip(LABELS, window_sizes, fake_cls_G)]
 
-    # Discriminator loss on fake data
-    # Data alignment of results from generators
+    # 判别器对伪造数据损失
+    # 三个生成器的结果的数据对齐
     fake_data_GtoD = {}
     fake_cls_GtoD = {}
     for i in range(N):
@@ -539,7 +501,7 @@ def discriminate_fake(args, X, Y, LABELS,
     fake_labels = [torch.zeros_like(real_label).to(device) for real_label in real_labels]
 
     with get_autocast_context(args.amp_dtype):
-        # Automatic Mixed Precision context
+        # 自动混合精度上下文
         dis_fake_outputD = []
         for i in range(N):
             row = []
@@ -552,7 +514,7 @@ def discriminate_fake(args, X, Y, LABELS,
             dis_fake_outputD.append(row)  # dis_fake_outputD[i][j] = Di(Gj)
 
         if mode == "train_D":
-            loss_matrix = torch.zeros(N, N + 1, device=device)  # device depends on your model's location
+            loss_matrix = torch.zeros(N, N + 1, device=device)  # device 取决于你的模型位置
             weight = weight_matrix.clone().detach()  # [N, N+1]
             for i in range(N):
                 for j in range(N + 1):
@@ -561,7 +523,7 @@ def discriminate_fake(args, X, Y, LABELS,
                     elif j == N:
                         loss_matrix[i, j] = dis_fake_outputD[i][j]
         elif mode == "train_G":
-            loss_matrix = torch.zeros(N, N, device=device)  # device depends on your model's location
+            loss_matrix = torch.zeros(N, N, device=device)  # device 取决于你的模型位置
             weight = weight_matrix.clone().detach()  # [N, N]
             for i in range(N):
                 for j in range(N):
@@ -574,14 +536,14 @@ def discriminate_fake(args, X, Y, LABELS,
                           zip(fake_data_G, Y)]
             loss_matrix = loss_mse_G
             loss_DorG = loss_DorG + torch.stack(loss_matrix).to(device)
-            # ---------------- Add Classification Loss -----------------
-            # Calculate cross-entropy loss for the classification branch of each generator
-            # LABELS passed as true labels (assuming its shape matches the first dimension of fake_data_cls[i])
+            # ---------------- 添加分类损失 -----------------
+            # 针对每个生成器的分类分支计算交叉熵损失
+            # LABELS 作为真实标签传入（假设其 shape 与 fake_data_cls[i] 第一维度匹配）
             cls_losses = [F.cross_entropy(fake_cls, l[:, -1, :].squeeze()) for (fake_cls, l) in
                           zip(fake_logits_G, LABELS)]
-            # Can take average or sum (average is taken here)
+            # 可以取平均或者加总（此处取平均）
             classification_loss = torch.stack(cls_losses)
-            # Combine generator loss: original loss plus classification loss
+            # 合并生成器的 loss：原始 loss 与分类 loss 相加
             loss_DorG = loss_DorG + classification_loss
             # --------------------------------------------------
 
@@ -590,9 +552,9 @@ def discriminate_fake(args, X, Y, LABELS,
 
 def do_distill(rank, generators, dataloaders, optimizers, window_sizes, device,
                *,
-               alpha: float = 0.3,  # Soft target weight
-               temperature: float = 2.0,  # Temperature coefficient
-               grad_clip: float = 1.0,  # Gradient clipping limit (L2-norm)
+               alpha: float = 0.3,  # 软目标权重
+               temperature: float = 2.0,  # 温度系数
+               grad_clip: float = 1.0,  # 梯度裁剪上限 (L2‑norm)
                mse_lambda: float = 0.8,
                ):
     teacher_generator = generators[rank[0]]  # Teacher generator is ranked first
@@ -628,21 +590,16 @@ def do_distill(rank, generators, dataloaders, optimizers, window_sizes, device,
         # Forward pass with student generator
         student_output, student_cls = student_generator(x_student)
 
-        # # Calculate distillation loss (MSE between teacher and student generator's outputs)
-        # soft_loss = mse_lambda * F.mse_loss(student_output, teacher_output) * (alpha * temperature ** 2)
-        # hard_loss = F.mse_loss(student_output * temperature, y) * (1 - alpha)
-        # distillation_loss = soft_loss + hard_loss
-
-        # Calculate softmax distribution after applying temperature scaling
+        # 使用温度缩放后计算 softmax 分布
         teacher_soft = F.softmax(teacher_cls.detach() / temperature, dim=1)
         student_log_soft = F.log_softmax(student_cls / temperature, dim=1)
 
-        # Soft label learning loss: KL divergence
+        # 软标签学习损失：KL 散度
         soft_loss = F.kl_div(student_log_soft, teacher_soft, reduction="batchmean") * (alpha * temperature ** 2)
 
         label_onehot = F.one_hot(label.long(), num_classes=student_cls.size(1)).float()
 
-        # Hard target loss: calculate cross-entropy between student classification output and true labels
+        # 硬目标损失：学生分类输出和真实标签计算交叉熵
         hard_loss = nn.BCEWithLogitsLoss()(student_cls, label_onehot) * (1 - alpha)
         hard_loss += F.mse_loss(student_output * temperature, y) * (1 - alpha) * mse_lambda
         distillation_loss = soft_loss + hard_loss
@@ -658,3 +615,11 @@ def do_distill(rank, generators, dataloaders, optimizers, window_sizes, device,
         # student_optimizer.step()  # Assuming same optimizer for all generators, modify as needed
         scaler.step(student_optimizer)
         scaler.update()
+
+
+if __name__ == "__main__" and __package__ is None:
+    import sys
+    from pathlib import Path
+
+    # 将当前文件所在目录的上级加入 sys.path
+    sys.path.append(str(Path(__file__).resolve().parent.parent))
